@@ -14,7 +14,7 @@
         <div class="brand-mark" aria-hidden="true">M</div>
         <div class="brand-text">
           <h1>Owlet</h1>
-          <p>Local study assistant · qwen3:8b</p>
+          <p>Local study assistant · <span id="brandModel">qwen3:8b</span></p>
         </div>
       </div>
 
@@ -100,20 +100,36 @@
 
       <section class="chat-panel" aria-label="Chat">
         <div class="chat-head">
-          <div>
+          <div class="chat-head-text">
             <h2 id="chatTitle">New conversation</h2>
             <p id="chatSubtitle">Ask about a course, assignment, PDF, or study task.</p>
           </div>
           <button id="newChatBtn" class="btn btn-ghost small" type="button">New chat</button>
         </div>
 
-        <div id="messages" class="messages" aria-live="polite">
-          <div class="welcome">
-            <div class="welcome-mark" aria-hidden="true">M</div>
-            <h2>Your Moodle, with a local brain.</h2>
-            <p>Log in once and your courses, assignments, instructions, and files are fetched automatically. Ask about any of them — everything runs on your laptop.</p>
-            <div class="suggestions" id="suggestions"></div>
+        <div id="modelNotice" class="model-notice hidden" role="status">
+          <div class="model-notice-text">
+            <strong id="modelNoticeTitle">Model not installed</strong>
+            <span id="modelNoticeBody"></span>
           </div>
+          <div class="model-notice-actions">
+            <code id="modelNoticeCommand"></code>
+            <button id="modelRetryBtn" class="btn btn-ghost small" type="button">Check again</button>
+          </div>
+        </div>
+
+        <div class="chat-body">
+          <div id="messages" class="messages" aria-live="polite">
+            <div class="welcome">
+              <div class="welcome-mark" aria-hidden="true">M</div>
+              <h2>Your Moodle, with a local brain.</h2>
+              <p>Log in once and your courses, assignments, instructions, and files are fetched automatically. Ask about any of them — everything runs on your laptop.</p>
+              <div class="suggestions" id="suggestions"></div>
+            </div>
+          </div>
+          <button id="scrollBtn" class="scroll-btn hidden" type="button" aria-label="Scroll to the latest message" title="Jump to latest">
+            <span aria-hidden="true">↓</span>
+          </button>
         </div>
 
         <div id="approvalBar" class="approval-bar hidden" role="status"></div>
@@ -124,6 +140,7 @@
         </form>
         <div class="composer-meta">
           <span id="agentActivity">Ready</span>
+          <span class="composer-hint">Enter to send · Shift+Enter for a new line</span>
           <span id="modelMeta">qwen3:8b · local</span>
         </div>
       </section>

@@ -86,6 +86,10 @@ Then open **http://127.0.0.1:8765** in your browser.
    and assignments automatically.
 5. Start chatting, or press **Draft** next to any assignment.
 
+If Ollama or the model isn't ready, an amber banner above the chat shows the exact
+command to fix it. Long answers scroll normally; the **↓** button jumps back to the
+newest message.
+
 Chrome remembers your login, so next time you usually won't need to log in again.
 
 > **Does your campus show a username/password popup *before* the Moodle page

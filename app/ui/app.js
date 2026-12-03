@@ -41,6 +41,7 @@
   const $ = (id) => document.getElementById(id);
 
   const els = {
+    brandModel: $("brandModel"),
     modelBadge: $("modelBadge"),
     browserBadge: $("browserBadge"),
     agentBadge: $("agentBadge"),
@@ -68,6 +69,12 @@
     chatSubtitle: $("chatSubtitle"),
     newChatBtn: $("newChatBtn"),
     messages: $("messages"),
+    scrollBtn: $("scrollBtn"),
+    modelNotice: $("modelNotice"),
+    modelNoticeTitle: $("modelNoticeTitle"),
+    modelNoticeBody: $("modelNoticeBody"),
+    modelNoticeCommand: $("modelNoticeCommand"),
+    modelRetryBtn: $("modelRetryBtn"),
     approvalBar: $("approvalBar"),
     composer: $("composer"),
     messageInput: $("messageInput"),
@@ -104,6 +111,7 @@
   // ---------- state ----------
 
   const state = {
+    ollama: null,
     conversationId: null,
     running: false,
     conversationStarted: false,
@@ -217,6 +225,10 @@
   function humanize(value) {
     const text = String(value ?? "").replace(/[_-]+/g, " ").trim();
     return text ? text.charAt(0).toUpperCase() + text.slice(1) : "this action";
+  }
+
+  function modelName() {
+    return state.ollama?.model || "qwen3:8b";
   }
 
   function plural(count, one, many) {
@@ -450,11 +462,19 @@
     return el.scrollHeight - el.scrollTop - el.clientHeight < 140;
   }
 
+  function updateScrollButton() {
+    if (!els.messages || !els.scrollBtn) return;
+    const el = els.messages;
+    const overflow = el.scrollHeight - el.clientHeight > 60;
+    els.scrollBtn.classList.toggle("hidden", !overflow || nearBottom());
+  }
+
   function scrollToBottom(force) {
     if (!els.messages) return;
     if (force || nearBottom()) {
       els.messages.scrollTop = els.messages.scrollHeight;
     }
+    updateScrollButton();
   }
 
   function removeWelcome() {
@@ -467,6 +487,7 @@
     els.messages.innerHTML = welcomeMarkup;
     els.messages.scrollTop = 0;
     renderSuggestions();
+    updateScrollButton();
   }
 
   function createMessage(role, text, options = {}) {
@@ -1112,7 +1133,7 @@
         state.conversationId = response.conversation_id;
         state.conversationStarted = true;
         setText(els.chatTitle, truncate(`Draft: ${name}`, 70));
-        setText(els.chatSubtitle, "Drafting · qwen3:8b · nothing is submitted");
+        setText(els.chatSubtitle, `Drafting · ${modelName()} · nothing is submitted`);
         setRunning(true);
         closeDraft();
         showToast("Drafting started. Approve any overwrite the agent asks for.");
@@ -1451,15 +1472,58 @@
 
   function updateOllama(ollama) {
     if (!ollama) return;
+    state.ollama = ollama;
+    const model = ollama.model || modelName();
     if (!ollama.reachable) {
       setBadge(els.modelBadge, "Ollama offline", "bad", ollama.error || "Ollama is not reachable");
-    } else if (!ollama.installed) {
-      setBadge(els.modelBadge, `${ollama.model} missing`, "warn", ollama.error || "Model not installed");
+    } else if (ollama.installed === false) {
+      setBadge(els.modelBadge, `${model} missing`, "warn", ollama.error || "Model not installed");
     } else {
       const latency = ollama.latency_ms ? ` · ${ollama.latency_ms} ms` : "";
-      setBadge(els.modelBadge, ollama.model, "ok", `Ollama ready${latency}`);
+      setBadge(els.modelBadge, model, "ok", `Ollama ready${latency}`);
     }
-    setText(els.modelMeta, `${ollama.model || "qwen3:8b"} · local${ollama.reachable ? "" : " · offline"}`);
+    setText(els.brandModel, model);
+    setText(els.modelMeta, `${model} · local${ollama.reachable ? "" : " · offline"}`);
+    updateModelNotice(ollama);
+  }
+
+  function updateModelNotice(ollama) {
+    if (!els.modelNotice) return;
+    if (ollama.reachable === false) {
+      els.modelNotice.classList.remove("hidden");
+      setText(els.modelNoticeTitle, "Ollama is not running");
+      setText(
+        els.modelNoticeBody,
+        ollama.error ||
+          "Start the Ollama app, then reload this page. Nothing leaves your laptop."
+      );
+      setText(els.modelNoticeCommand, "ollama serve");
+      return;
+    }
+    if (ollama.installed === false) {
+      els.modelNotice.classList.remove("hidden");
+      setText(els.modelNoticeTitle, `${ollama.model} is not installed`);
+      setText(
+        els.modelNoticeBody,
+        "Pull the model once in a terminal, then reload this page. It is a large download, but it only happens once."
+      );
+      setText(els.modelNoticeCommand, `ollama pull ${ollama.model}`);
+      return;
+    }
+    els.modelNotice.classList.add("hidden");
+  }
+
+  async function recheckModel() {
+    const snapshot = await api("/api/state");
+    updateOllama(snapshot.ollama);
+    const ollama = snapshot.ollama || {};
+    if (ollama.reachable === false) {
+      showToast("Ollama is still unreachable.", "bad");
+    } else if (ollama.installed === false) {
+      showToast(`${ollama.model} is still not installed.`, "bad");
+    } else {
+      showToast("Ollama is ready.", "ok");
+    }
   }
 
   function updateBrowser(browser) {
@@ -1677,7 +1741,7 @@
     const input = els.messageInput;
     if (!input) return;
     input.style.height = "auto";
-    input.style.height = `${Math.min(input.scrollHeight, 180)}px`;
+    input.style.height = `${Math.min(input.scrollHeight, 168)}px`;
   }
 
   async function sendMessage(rawText) {
@@ -1703,7 +1767,7 @@
     }
     if (!state.conversationStarted || state.conversationId === null) {
       setText(els.chatTitle, truncate(text, 70));
-      setText(els.chatSubtitle, "Local conversation · qwen3:8b");
+      setText(els.chatSubtitle, `Local conversation · ${modelName()}`);
     }
     state.conversationStarted = true;
     setRunning(true);
@@ -2168,6 +2232,16 @@
       if (!saved) applyTheme(event.matches ? "dark" : "light");
     });
 
+    els.modelRetryBtn?.addEventListener("click", () => {
+      withLoading(els.modelRetryBtn, async () => {
+        try {
+          await recheckModel();
+        } catch (error) {
+          showToast(error.message, "bad");
+        }
+      });
+    });
+
     els.composer?.addEventListener("submit", (event) => {
       event.preventDefault();
       sendMessage(els.messageInput?.value);
@@ -2175,6 +2249,8 @@
 
     els.messageInput?.addEventListener("input", autosize);
     els.messageInput?.addEventListener("keydown", (event) => {
+      // Leave Enter alone while an IME is composing (CJK input, some accents).
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
         sendMessage(els.messageInput.value);
@@ -2186,6 +2262,13 @@
       if (!suggestion) return;
       const prompt = suggestion.dataset.prompt;
       if (prompt) sendMessage(prompt);
+    });
+
+    els.messages?.addEventListener("scroll", updateScrollButton, { passive: true });
+    els.scrollBtn?.addEventListener("click", () => {
+      if (els.messages) els.messages.scrollTop = els.messages.scrollHeight;
+      updateScrollButton();
+      els.messageInput?.focus();
     });
 
     els.stopBtn?.addEventListener("click", stopAgent);
@@ -2366,6 +2449,8 @@
         refreshBrowserStatus();
       }
     });
+
+    window.addEventListener("resize", updateScrollButton);
 
     window.setInterval(refreshBrowserStatus, 5000);
   }
