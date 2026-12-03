@@ -1,20 +1,48 @@
 """Typed, validated application configuration.
 
 All values come from environment variables (optionally loaded from ``.env``).
-No secret is ever stored here: the Moodle password never enters the process.
+The Moodle account password enters the process only when the owner opts in with
+``LMS_AUTO_LOGIN=true``; it stays in memory, is excluded from ``repr``, and is
+never logged, stored in the database, or sent to the model.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# The one place the default model is named. Override it with OLLAMA_MODEL.
+DEFAULT_OLLAMA_MODEL = "qwen3.5:9b"
 load_dotenv(PROJECT_ROOT / ".env")
+
+# Hostnames that mean "the machine this app runs on".
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+# Tailscale hands out addresses from these ranges, so a peer can be recognised
+# from the literal address without trusting DNS. Anything else is off-limits.
+TAILSCALE_NETWORKS = (
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fd7a:115c:a1e0::/48"),
+)
+
+
+def is_tailscale_host(host: str) -> bool:
+    """True for a Tailscale CGNAT/ULA address or a MagicDNS ``*.ts.net`` name."""
+
+    name = host.strip().strip("[]").lower()
+    if name.endswith(".ts.net"):
+        return True
+    try:
+        address = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return any(address in network for network in TAILSCALE_NETWORKS)
 
 
 def _env_str(name: str, default: str) -> str:
@@ -89,6 +117,8 @@ class Settings:
     log_level: str
 
     ollama_host: str
+    # True when the owner opted into a Tailscale peer via OLLAMA_ALLOW_REMOTE.
+    ollama_allow_remote: bool
     ollama_model: str
     ollama_num_ctx: int
     ollama_temperature: float
@@ -103,8 +133,16 @@ class Settings:
     moodle_url: str | None
     # Courses hidden everywhere, as (host, Moodle course id) from IGNORED_COURSES.
     ignored_courses: frozenset[tuple[str, str]]
+    # Opt-in automatic Moodle account login (see AGENTS.md §1). Off by default;
+    # when off these values are ignored and login stays manual.
+    lms_auto_login: bool
+    lms_username: str
+    lms_password: str = field(repr=False)
 
     max_download_mb: int
+    # Chat image attachments: per-image size cap and how many one message may carry.
+    max_image_mb: int
+    max_images_per_message: int
     max_page_chars: int
     max_tool_result_chars: int
     approval_timeout_s: int
@@ -145,12 +183,39 @@ class Settings:
         return self.project_root / "logs"
 
     @property
+    def chat_images_dir(self) -> Path:
+        """Attached chat images, kept outside the user's workspace.
+
+        The database stores only a reference; the bytes live here so SQLite
+        stays small and history can be re-rendered after a reload.
+        """
+        return self.database_dir / "chat_images"
+
+    @property
     def config_dir(self) -> Path:
         return self.project_root / "config"
 
     @property
     def max_download_bytes(self) -> int:
         return self.max_download_mb * 1024 * 1024
+
+    @property
+    def max_image_bytes(self) -> int:
+        return self.max_image_mb * 1024 * 1024
+
+    @property
+    def ollama_is_remote(self) -> bool:
+        """True when the model runs on a Tailscale peer instead of this machine."""
+
+        return (urlparse(self.ollama_host).hostname or "") not in LOOPBACK_HOSTS
+
+    @property
+    def lms_credentials(self) -> tuple[str, str] | None:
+        """The opt-in Moodle account pair, or None when login stays manual."""
+
+        if self.lms_auto_login and self.lms_username and self.lms_password:
+            return self.lms_username, self.lms_password
+        return None
 
     @property
     def moodle_host(self) -> str | None:
@@ -165,6 +230,7 @@ class Settings:
             self.workspace_dir,
             self.generated_dir,
             self.database_dir,
+            self.chat_images_dir,
             self.logs_dir,
             self.browser_profile_dir,
             self.config_dir,
@@ -182,20 +248,44 @@ def load_settings() -> Settings:
         )
 
     ollama_host = _env_str("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+    ollama_allow_remote = _env_bool("OLLAMA_ALLOW_REMOTE", False)
     parsed = urlparse(ollama_host)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"OLLAMA_HOST is not a valid http(s) URL: {ollama_host!r}")
-    if parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
-        raise ValueError(
-            "OLLAMA_HOST must point at the local Ollama daemon. "
-            "Remote/cloud inference is deliberately unsupported."
-        )
+    if parsed.hostname not in LOOPBACK_HOSTS:
+        if not ollama_allow_remote:
+            raise ValueError(
+                f"OLLAMA_HOST points at {parsed.hostname!r}, which is not this machine. "
+                "Set OLLAMA_ALLOW_REMOTE=true to use a Tailscale peer "
+                "(100.64.0.0/10 or *.ts.net). Cloud inference is unsupported."
+            )
+        if not is_tailscale_host(parsed.hostname):
+            raise ValueError(
+                f"OLLAMA_HOST {parsed.hostname!r} is not a Tailscale address. "
+                "OLLAMA_ALLOW_REMOTE=true admits only 100.64.0.0/10, "
+                "fd7a:115c:a1e0::/48, and *.ts.net hosts; "
+                "public and LAN endpoints stay refused."
+            )
 
     moodle_url = _env_str("MOODLE_URL", "") or None
     if moodle_url:
         parsed_moodle = urlparse(moodle_url)
         if parsed_moodle.scheme not in {"http", "https"} or not parsed_moodle.hostname:
             raise ValueError(f"MOODLE_URL must be an http(s) URL, got {moodle_url!r}")
+
+    lms_auto_login = _env_bool("LMS_AUTO_LOGIN", False)
+    lms_username = _env_str("LMS_USERNAME", "")
+    # Passwords may contain leading/trailing spaces, so never strip this one.
+    lms_password = os.getenv("LMS_PASSWORD", "") or ""
+    if lms_auto_login and not (lms_username and lms_password):
+        raise ValueError(
+            "LMS_AUTO_LOGIN=true needs both LMS_USERNAME and LMS_PASSWORD in .env. "
+            "Set them, or remove the flag and log in manually in Chrome."
+        )
+    if not lms_auto_login:
+        # Keep the secret out of the process entirely unless it is opted in.
+        lms_username = ""
+        lms_password = ""
 
     profile = Path(_env_str("BROWSER_PROFILE_DIR", "browser/profile"))
     if not profile.is_absolute():
@@ -219,7 +309,8 @@ def load_settings() -> Settings:
         app_port=_env_int("APP_PORT", 8765, 1024, 65535),
         log_level=_env_str("LOG_LEVEL", "INFO").upper(),
         ollama_host=ollama_host,
-        ollama_model=_env_str("OLLAMA_MODEL", "qwen3:8b"),
+        ollama_allow_remote=ollama_allow_remote,
+        ollama_model=_env_str("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL),
         ollama_num_ctx=_env_int("OLLAMA_NUM_CTX", 16384, 2048, 65536),
         ollama_temperature=_env_float("OLLAMA_TEMPERATURE", 0.2, 0.0, 2.0),
         ollama_timeout_s=_env_int("OLLAMA_TIMEOUT_S", 600, 30, 3600),
@@ -231,11 +322,16 @@ def load_settings() -> Settings:
         browser_profile_dir=profile,
         moodle_url=moodle_url,
         ignored_courses=_env_course_urls("IGNORED_COURSES"),
+        lms_auto_login=lms_auto_login,
+        lms_username=lms_username,
+        lms_password=lms_password,
         max_download_mb=_env_int("MAX_DOWNLOAD_MB", 50, 1, 500),
+        max_image_mb=_env_int("MAX_IMAGE_MB", 8, 1, 20),
+        max_images_per_message=_env_int("MAX_IMAGES_PER_MESSAGE", 4, 1, 10),
         max_page_chars=_env_int("MAX_PAGE_CHARS", 14000, 2000, 100000),
         max_tool_result_chars=_env_int("MAX_TOOL_RESULT_CHARS", 8000, 1000, 50000),
         approval_timeout_s=_env_int("APPROVAL_TIMEOUT_S", 300, 30, 3600),
-        max_agent_iterations=_env_int("MAX_AGENT_ITERATIONS", 12, 1, 50),
+        max_agent_iterations=_env_int("MAX_AGENT_ITERATIONS", 20, 1, 50),
         sync_on_connect=_env_bool("SYNC_ON_CONNECT", True),
         due_soon_hours=due_soon_hours,
         due_urgent_hours=due_urgent_hours,

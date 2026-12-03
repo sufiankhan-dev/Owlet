@@ -33,7 +33,7 @@ class ScriptedLLM:
         self.calls: list[dict] = []
 
     async def health(self) -> dict:
-        return {"ok": True, "reachable": True, "model": "qwen3:8b", "installed": True}
+        return {"ok": True, "reachable": True, "model": "qwen3.5:9b", "installed": True}
 
     async def stream_chat(self, messages, **kwargs):
         self.calls.append({"messages": [dict(m) for m in messages]})
@@ -125,6 +125,19 @@ def test_inputs_skip_text_already_in_assignment_md(tmp_path: Path) -> None:
         "Course/Lab/attachments/data.csv",
         "Course/Lab/extracted/big.pdf.txt",
     ]
+
+
+def test_reference_text_replaces_the_binary_in_the_input_list(tmp_path: Path) -> None:
+    jail = _jail(tmp_path)
+    base = tmp_path / "workspace" / "Course" / "Lab"
+    (base / "reference_materials").mkdir(parents=True)
+    (base / "extracted" / "references").mkdir(parents=True)
+    (base / "reference_materials" / "lab1.pdf").write_bytes(b"%PDF-1.4")
+    (base / "extracted" / "references" / "lab1.txt").write_text(
+        "LAB 1: normalize the relation.", encoding="utf-8"
+    )
+
+    assert input_files(jail, base) == ["Course/Lab/extracted/references/lab1.txt"]
 
 
 def test_size_limits_are_clamped_not_rejected() -> None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
@@ -16,6 +17,7 @@ from pydantic import ValidationError
 
 from agent.llm import LLMError, LLMResult, OllamaService, ToolCallRequest
 from agent.prompts import build_draft_prompt, build_system_prompt
+from app.chat_images import attach_prompt_images
 from app.config import Settings
 from app.security import truncate_text
 from browser.session import BrowserSession
@@ -51,6 +53,9 @@ class AgentOutcome:
     steps: int = 0
     tool_calls: int = 0
     model: str = ""
+    # Stable id of the last assistant message this run streamed. The dashboard
+    # uses it to finalise exactly one bubble instead of appending a second copy.
+    message_id: str = ""
 
 
 @dataclass
@@ -118,22 +123,42 @@ class MoodleAgent:
         system_prompt = build_system_prompt(
             tool_names=self.registry.names(),
             workspace_root=str(self.settings.workspace_dir),
+            model=self.settings.ollama_model,
         )
         if run.mode == "draft":
             system_prompt += build_draft_prompt()
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for message in history[-10:]:
             content = str(message.get("content") or "").strip()
-            if not content:
+            refs = message.get("images")
+            if not content and not refs:
                 continue
-            messages.append(
-                {"role": message["role"], "content": truncate_text(content, 6000)}
-            )
+            entry: dict[str, Any] = {
+                "role": message["role"],
+                "content": truncate_text(content, 6000) if content else "",
+            }
+            if message["role"] == "user" and isinstance(refs, list) and refs:
+                entry["images"] = refs
+            messages.append(entry)
 
-        emit("status", "Thinking with qwen3:8b", {"model": self.settings.ollama_model})
+        # Vision input is re-encoded from disk each turn (the DB stores only a
+        # reference), bounded so a long chat cannot swamp the context window.
+        attached_images = attach_prompt_images(
+            self.settings, run.conversation_id, messages
+        )
+        if attached_images:
+            logger.info("Attached %s image(s) to the prompt", attached_images)
+
+        emit(
+            "status",
+            f"Thinking with {self.settings.ollama_model}",
+            {"model": self.settings.ollama_model},
+        )
         outcome = AgentOutcome(model=self.settings.ollama_model)
         files_created = 0
         nudges = 0
+        consecutive_failures = 0
+        blocked_repeats = 0
 
         for step in range(1, self.settings.max_agent_iterations + 1):
             if run.stop_requested:
@@ -143,16 +168,27 @@ class MoodleAgent:
             outcome.steps = step
             ctx.log("agent", f"Model round {step}", {"model": self.settings.ollama_model})
 
+            # One stable id per model round. Every delta and the final message
+            # event carry it, so the dashboard can stream into exactly one
+            # bubble and never append the same answer a second time.
+            message_id = uuid.uuid4().hex[:12]
+            outcome.message_id = message_id
+
             try:
                 result = await self.llm.stream_chat(
                     messages,
                     tools=self.registry.schemas(),
-                    on_delta=lambda delta: emit("assistant_delta", delta, None),
+                    on_delta=lambda delta, mid=message_id, round_no=step: emit(
+                        "assistant_delta",
+                        delta,
+                        {"message_id": mid, "step": round_no},
+                    ),
                     should_stop=lambda: run.stop_requested,
                 )
             except LLMError as exc:
                 outcome.error = exc.message
-                ctx.log("error", exc.message, {"kind": exc.kind})
+                # _finish emits the single "error" event; logging it here too
+                # would duplicate the bubble and the activity row in the UI.
                 return await self._finish(run, outcome, emit, exc.message)
             except Exception as exc:
                 logger.exception("Unexpected model failure")
@@ -164,7 +200,15 @@ class MoodleAgent:
                 return await self._finish(run, outcome, emit, "Stopped by user")
 
             if result.content:
-                emit("assistant_message", result.content, None)
+                emit(
+                    "assistant_message",
+                    result.content,
+                    {
+                        "message_id": message_id,
+                        "step": step,
+                        "final": not result.tool_calls,
+                    },
+                )
 
             if (
                 not result.tool_calls
@@ -194,8 +238,9 @@ class MoodleAgent:
                 if not outcome.content:
                     # Reported once, by _finish.
                     outcome.error = (
-                        "The model returned an empty response. Try rephrasing, or check that "
-                        "qwen3:8b is running."
+                        "The model returned no visible answer. Thinking mode may have used "
+                        "the whole reply for reasoning; try again, or set OLLAMA_THINK=false. "
+                        f"Also check that {self.settings.ollama_model} is installed and running."
                     )
                 return await self._finish(run, outcome, emit, outcome.content)
 
@@ -219,8 +264,10 @@ class MoodleAgent:
                     outcome.cancelled = True
                     return await self._finish(run, outcome, emit, "Stopped by user")
                 outcome.tool_calls += 1
-                tool_payload = await self._execute_tool(ctx, call, emit, run)
-                if call.name in _FILE_TOOLS and '"ok": true' in tool_payload:
+                tool_payload, tool_ok, blocked = await self._execute_tool(
+                    ctx, call, emit, run
+                )
+                if call.name in _FILE_TOOLS and tool_ok:
                     files_created += 1
                 messages.append(
                     {
@@ -229,6 +276,20 @@ class MoodleAgent:
                         "content": tool_payload,
                     }
                 )
+                consecutive_failures = 0 if tool_ok else consecutive_failures + 1
+                blocked_repeats = blocked_repeats + 1 if blocked else 0
+                if blocked_repeats >= 2:
+                    outcome.error = (
+                        "Stopped because the model kept repeating a tool call that had "
+                        "already failed twice. The real error is in the earlier tool result."
+                    )
+                    return await self._finish(run, outcome, emit, outcome.content)
+                if consecutive_failures >= 8:
+                    outcome.error = (
+                        "Stopped after 8 consecutive tool failures to avoid a loop. "
+                        "Check the browser login and the Moodle URLs, then try a smaller step."
+                    )
+                    return await self._finish(run, outcome, emit, outcome.content)
 
         outcome.error = (
             f"Stopped after {self.settings.max_agent_iterations} tool rounds to avoid a loop. "
@@ -252,15 +313,53 @@ class MoodleAgent:
         call: ToolCallRequest,
         emit: EmitFn,
         run: AgentRun,
-    ) -> str:
+    ) -> tuple[str, bool, bool]:
+        """Run one tool call.
+
+        Returns ``(serialized_payload, ok, repeat_blocked)``. A call that has
+        already failed twice with the exact same arguments is not run again: the
+        model gets a clear "change approach" message instead of burning every
+        remaining round on the same broken request.
+        """
+
+        try:
+            signature = call.name + "|" + json.dumps(
+                call.arguments, sort_keys=True, default=str
+            )
+        except Exception:
+            signature = call.name
+        failures: dict[str, int] = ctx.state.setdefault("tool_failure_signatures", {})
+        if failures.get(signature, 0) >= 2:
+            payload = {
+                "ok": False,
+                "error": (
+                    "This exact tool call already failed twice in this run. Do not call it "
+                    "again. Read the earlier error, change the arguments or the approach, "
+                    "and if it still cannot work, tell the user what is blocking it."
+                ),
+                "repeat_blocked": True,
+            }
+            emit("tool_result", payload["error"], payload)
+            ctx.log("tool", payload["error"], {"tool": call.name, "ok": False})
+            return self._serialize(payload), False, True
+
+        def finish(payload: dict[str, Any], message: str) -> tuple[str, bool, bool]:
+            ok = bool(payload.get("ok"))
+            if ok:
+                failures.pop(signature, None)
+            else:
+                failures[signature] = failures.get(signature, 0) + 1
+            emit("tool_result", message, payload)
+            ctx.log("tool", message, {"tool": call.name, "ok": ok})
+            return self._serialize(payload), ok, False
+
         spec = self.registry.get(call.name)
         if spec is None:
             payload = {
                 "ok": False,
                 "error": f"Unknown tool {call.name!r}. Available tools: {self.registry.names()}",
             }
-            emit("tool_result", f"Unknown tool: {call.name}", payload)
-            return self._serialize(payload)
+            return finish(payload, f"Unknown tool: {call.name}")
 
         emit(
             "tool_start",
@@ -277,8 +376,7 @@ class MoodleAgent:
                 "error": "Invalid arguments for this tool.",
                 "details": exc.errors(include_url=False),
             }
-            emit("tool_result", f"Invalid arguments for {call.name}", payload)
-            return self._serialize(payload)
+            return finish(payload, f"Invalid arguments for {call.name}")
 
         try:
             ctx.check_cancel()
@@ -304,9 +402,7 @@ class MoodleAgent:
             }
             message = payload["error"]
 
-        emit("tool_result", message, payload)
-        ctx.log("tool", message, {"tool": call.name, "ok": payload.get("ok")})
-        return self._serialize(payload)
+        return finish(payload, message)
 
     def _serialize(self, payload: dict[str, Any]) -> str:
         text = json.dumps(payload, ensure_ascii=False, default=str)
@@ -338,9 +434,13 @@ class MoodleAgent:
             except Exception:
                 logger.exception("Could not save assistant message")
         if outcome.cancelled:
-            emit("stopped", "Agent stopped", {"steps": outcome.steps})
+            emit(
+                "stopped",
+                "Agent stopped",
+                {"steps": outcome.steps, "message_id": outcome.message_id},
+            )
         elif outcome.error:
-            emit("error", outcome.error, None)
+            emit("error", outcome.error, {"message_id": outcome.message_id})
         else:
             emit(
                 "done",
@@ -349,6 +449,7 @@ class MoodleAgent:
                     "steps": outcome.steps,
                     "tool_calls": outcome.tool_calls,
                     "model": outcome.model,
+                    "message_id": outcome.message_id,
                 },
             )
         return outcome
