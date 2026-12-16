@@ -91,8 +91,6 @@ Then open **http://127.0.0.1:8765** in your browser.
 3. **Log in to Moodle in that Chrome window**, the same way you normally do.
 4. Wait a moment. Owlet notices you're logged in and starts syncing your courses
    and assignments automatically.
-5. Start chatting, or press **Draft** next to any assignment. Use the paperclip
-   to attach a screenshot or photo, or paste/drop images straight into the chat.
 
 If Ollama or the model isn't ready, an amber banner above the chat shows the exact
 command to fix it. Long answers scroll normally; the **↓** button jumps back to the
